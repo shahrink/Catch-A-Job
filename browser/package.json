@@ -1,0 +1,12 @@
+{
+  "name": "catch-a-job-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "login": "node login.js",
+    "collect": "node collector.js"
+  },
+  "dependencies": {
+    "playwright": "^1.49.1"
+  }
+}
