@@ -1,0 +1,12 @@
+{
+  "name": "catch-a-job-ats",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "analyze": "node ats.js analyze"
+  },
+  "dependencies": {
+    "mammoth": "1.8.0",
+    "pdfjs-dist": "4.10.38"
+  }
+}

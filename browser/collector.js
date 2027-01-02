@@ -1,5 +1,4 @@
 import { chromium } from 'playwright';
-import fs from 'node:fs';
 import path from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -26,14 +25,6 @@ const projectRoot = path.basename(cwd).toLowerCase() === 'browser'
   ? path.resolve(cwd, '..')
   : path.resolve(cwd);
 const profile = path.join(projectRoot, 'browser', 'profile');
-const dataDir = path.join(projectRoot, 'data');
-const runTimestamp = new Date().toISOString()
-  .replace(/[-:]/g, '')
-  .replace(/\.(\d{3})Z$/, '$1Z');
-const timestampedDataFile = path.join(dataDir, `jobs-${runTimestamp}.json`);
-const latestDataFile = path.join(dataDir, 'jobs.json');
-
-fs.mkdirSync(dataDir, { recursive: true });
 
 const context = await chromium.launchPersistentContext(profile, {
   headless: process.env.HEADED !== '1',
@@ -109,6 +100,8 @@ async function fetchGuestCards(context, keywords, location, start) {
     const companyMatch = block.match(/<h4[^>]*class=["'][^"']*(?:base-search-card__subtitle|base-card__subtitle)[^"']*["'][^>]*>([\s\S]*?)<\/h4>/i);
     const locationMatch = block.match(/<span[^>]*class=["'][^"']*job-search-card__location[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const timeMatch = block.match(/(?:posted\s*)?(?:now|just now|\d+\s*(?:minute|min|hour|hr|day)s?\s*ago)/i);
+    const blockText = decodeHtml(block.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    const reposted = /(?:^|·)\s*Reposted(?:\s+\d+\s*(?:minute|min|hour|hr|day)s?\s*ago)?(?=\s*(?:·|$))/i.test(blockText);
     cards.push({
       id,
       title: decodeHtml(titleMatch?.[1] || ''),
@@ -116,6 +109,7 @@ async function fetchGuestCards(context, keywords, location, start) {
       location: decodeHtml(locationMatch?.[1] || ''),
       link: href?.startsWith('http') ? href : `https://www.linkedin.com${href}`,
       time: timeMatch?.[0] || '',
+      reposted,
     });
   }
   return cards;
@@ -174,6 +168,19 @@ async function fetchGuestDetail(context, id) {
     }
   }
   return null;
+}
+
+function hasRepostedLabel(html) {
+  const text = decodeHtml(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  return /(?:^|·)\s*Reposted(?:\s+\d+\s*(?:minute|min|hour|hr|day)s?\s*ago)?(?=\s*(?:·|$))/i.test(text);
+}
+
+async function fetchPublicReposted(context, id) {
+  const response = await context.request.get(`https://www.linkedin.com/jobs/view/${id}/`, {
+    headers: { accept: 'text/html' },
+  }).catch(() => null);
+  if (!response?.ok()) return false;
+  return hasRepostedLabel(await response.text());
 }
 
 function postedAtIso(value) {
@@ -386,7 +393,10 @@ async function extractDetail(card) {
         .trim();
     }
     const timeMatch = text.match(/(?:posted\s*)?(?:just now|\bnow\b|\d+\s*(?:minute|min|hour|hr|day)s?\s*ago)/i)?.[0] || '';
-    return { title, company, location, description, time: timeMatch };
+    const reposted = lines.some((line) =>
+      /(?:^|·)\s*Reposted(?:\s+\d+\s*(?:minute|min|hour|hr|day)s?\s*ago)?(?=\s*(?:·|$))/i.test(line)
+    );
+    return { title, company, location, description, time: timeMatch, reposted };
   });
 
   let title = metadata.title || card.title;
@@ -399,6 +409,7 @@ async function extractDetail(card) {
     company,
     location: jobLocation,
     time: card.time || metadata.time || '',
+    reposted: metadata.reposted,
   };
 }
 
@@ -432,6 +443,15 @@ async function fetchBrowserDetail(page, id) {
     }
     return '';
   }).catch(() => '');
+}
+
+async function fetchBrowserDescription(page, id) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const description = await fetchBrowserDetail(page, id);
+    if (description) return description;
+    if (attempt < 2) await sleep(offsetDelaySeconds * 1000);
+  }
+  return '';
 }
 
 const jobs = [];
@@ -470,9 +490,10 @@ try {
         description = await fetchGuestDetail(context, card.id);
       }
       if (!description) {
-        description = await fetchBrowserDetail(page, card.id);
+        description = await fetchBrowserDescription(page, card.id);
       }
       if (!description) console.error(`Missing description for ${card.id}; all detail fallbacks exhausted`);
+      const publicReposted = card.reposted ? false : await fetchPublicReposted(context, card.id);
       const postedAt = postedAtIso(card.time);
       if (!args.url && postedAt && Date.now() - Date.parse(postedAt) > hours * 60 * 60 * 1000) continue;
       seen.add(card.id);
@@ -484,6 +505,7 @@ try {
         posted_at: postedAt,
         company_name: card.company,
         location: card.location,
+        reposted: card.reposted || publicReposted,
       });
     }
     if (pageNumber + 1 < pages && jobs.length < limit) await sleep(pageDelaySeconds * 1000);
@@ -573,7 +595,14 @@ try {
       });
       await page.locator('body').waitFor({ state: 'visible', timeout: 10_000 }).catch(() => {});
       await page.waitForTimeout(500);
-      const detail = await extractDetail(card);
+      let detail = await extractDetail(card);
+      if (!detail.description) {
+        const browserDescription = await fetchBrowserDescription(page, idFromDetail);
+        if (browserDescription) detail = { ...detail, description: browserDescription };
+      }
+      if (!detail.description) {
+        console.error(`Missing description for ${idFromDetail}; all detail fallbacks exhausted`);
+      }
       const postedAt = postedAtIso(detail.time);
       if (!args.url && postedAt && Date.now() - Date.parse(postedAt) > hours * 60 * 60 * 1000) {
         console.error(`Card '${card.title}' filtered by posted time: ${detail.time}`);
@@ -588,16 +617,12 @@ try {
         posted_at: postedAt,
         company_name: detail.company || card.company || '',
         location: detail.location || card.location || '',
+        reposted: detail.reposted,
       });
     }
   }
 } finally {
   console.error(`Finished: collected ${jobs.length} job(s); limit=${limit}, pages=${pages}`);
-  const json = JSON.stringify(jobs, null, 2);
-  fs.writeFileSync(timestampedDataFile, json);
-  fs.writeFileSync(latestDataFile, json);
-  console.error(`Saved timestamped JSON: ${timestampedDataFile}`);
-  console.error(`Updated latest JSON: ${latestDataFile}`);
   process.stdout.write(JSON.stringify(jobs));
   await context.close();
 }
